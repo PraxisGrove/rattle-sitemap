@@ -1,0 +1,6 @@
+{
+  "name": "rattle_sitemap_formal",
+  "mounts": {
+    "std": "../.antt-std"
+  }
+}

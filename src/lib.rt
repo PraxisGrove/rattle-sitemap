@@ -1,0 +1,330 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-sitemap`: Pure-Rattle RFC 9309 `robots.txt` Evaluator & sitemaps.org XML Sitemap Builder.
+//!
+//! Zero external dependencies, zero `unsafe`:
+//! - RFC 9309 `robots.txt` parser, formatter & longest-match evaluator (`User-agent`, `Allow`, `Disallow`,
+//!   `Crawl-delay`, `Sitemap:`, wildcard `*` and end-anchor `$`)
+//! - sitemaps.org 0.9 XML `<urlset>` & `<sitemapindex>` builders with strict XML escaping.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+fn xml_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A single `<url>` entry in an XML sitemap.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SitemapUrl {
+    pub loc: String,
+    pub lastmod: Option<String>,
+    pub changefreq: Option<String>,
+    pub priority: Option<String>,
+}
+
+/// sitemaps.org 0.9 `<urlset>` generator.
+#[derive(Clone, Debug, Default)]
+pub struct Sitemap {
+    pub urls: Vec<SitemapUrl>,
+}
+
+impl Sitemap {
+    pub fn new() -> Sitemap {
+        Sitemap { urls: Vec::new() }
+    }
+
+    pub fn add_url(
+        &mut self,
+        loc: &str,
+        lastmod: Option<&str>,
+        changefreq: Option<&str>,
+        priority: Option<&str>,
+    ) {
+        self.urls.push(SitemapUrl {
+            loc: String::from(loc),
+            lastmod: lastmod.map(String::from),
+            changefreq: changefreq.map(String::from),
+            priority: priority.map(String::from),
+        });
+    }
+
+    pub fn to_xml(&self) -> String {
+        let mut out = String::from(
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
+        );
+        for u in &self.urls {
+            out.push_str("  <url>\n");
+            out.push_str(&format!("    <loc>{}</loc>\n", xml_escape(&u.loc)));
+            if let Some(ref lm) = u.lastmod {
+                out.push_str(&format!("    <lastmod>{}</lastmod>\n", xml_escape(lm)));
+            }
+            if let Some(ref cf) = u.changefreq {
+                out.push_str(&format!("    <changefreq>{}</changefreq>\n", xml_escape(cf)));
+            }
+            if let Some(ref pr) = u.priority {
+                out.push_str(&format!("    <priority>{}</priority>\n", xml_escape(pr)));
+            }
+            out.push_str("  </url>\n");
+        }
+        out.push_str("</urlset>\n");
+        out
+    }
+}
+
+/// Generates a sitemaps.org `<sitemapindex>` referencing multiple child sitemap URLs.
+pub fn render_sitemap_index(sitemaps: &[(&str, Option<&str>)]) -> String {
+    let mut out = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
+    );
+    for &(loc, lastmod) in sitemaps {
+        out.push_str("  <sitemap>\n");
+        out.push_str(&format!("    <loc>{}</loc>\n", xml_escape(loc)));
+        if let Some(lm) = lastmod {
+            out.push_str(&format!("    <lastmod>{}</lastmod>\n", xml_escape(lm)));
+        }
+        out.push_str("  </sitemap>\n");
+    }
+    out.push_str("</sitemapindex>\n");
+    out
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RobotsRule {
+    pub allow: bool,
+    pub pattern: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RobotsGroup {
+    pub user_agents: Vec<String>,
+    pub rules: Vec<RobotsRule>,
+    pub crawl_delay: Option<u32>,
+}
+
+/// Parsed RFC 9309 `robots.txt` policy with longest-match rule evaluation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RobotsTxt {
+    pub groups: Vec<RobotsGroup>,
+    pub sitemaps: Vec<String>,
+}
+
+fn pattern_matches(pattern: &str, path: &str) -> bool {
+    if pattern.is_empty() {
+        return false;
+    }
+    let anchored_end = pattern.ends_with('$');
+    let pat = if anchored_end {
+        &pattern[..pattern.len() - 1]
+    } else {
+        pattern
+    };
+    let parts: Vec<&str> = pat.split('*').collect();
+    let mut pos = 0usize;
+    for (idx, part) in parts.iter().enumerate() {
+        if part.is_empty() {
+            continue;
+        }
+        if idx == 0 {
+            if !path[pos..].starts_with(part) {
+                return false;
+            }
+            pos += part.len();
+        } else if let Some(found) = path[pos..].find(part) {
+            pos += found + part.len();
+        } else {
+            return false;
+        }
+    }
+    if anchored_end {
+        pos == path.len()
+    } else {
+        true
+    }
+}
+
+impl RobotsTxt {
+    pub fn parse(src: &str) -> RobotsTxt {
+        let mut out = RobotsTxt::default();
+        let mut cur_group: Option<RobotsGroup> = None;
+        let mut seen_rule = false;
+
+        for raw_line in src.lines() {
+            let line = raw_line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let Some((k_raw, v_raw)) = line.split_once(':') else {
+                continue;
+            };
+            let key = k_raw.trim().to_ascii_lowercase();
+            let val = v_raw.trim();
+            match key.as_str() {
+                "user-agent" => {
+                    if seen_rule {
+                        if let Some(g) = cur_group.take() {
+                            out.groups.push(g);
+                        }
+                        seen_rule = false;
+                    }
+                    let g = cur_group.get_or_insert_with(|| RobotsGroup {
+                        user_agents: Vec::new(),
+                        rules: Vec::new(),
+                        crawl_delay: None,
+                    });
+                    g.user_agents.push(val.to_ascii_lowercase());
+                }
+                "allow" => {
+                    seen_rule = true;
+                    if let Some(g) = cur_group.as_mut() {
+                        if !val.is_empty() {
+                            g.rules.push(RobotsRule {
+                                allow: true,
+                                pattern: String::from(val),
+                            });
+                        }
+                    }
+                }
+                "disallow" => {
+                    seen_rule = true;
+                    if let Some(g) = cur_group.as_mut() {
+                        if !val.is_empty() {
+                            g.rules.push(RobotsRule {
+                                allow: false,
+                                pattern: String::from(val),
+                            });
+                        }
+                    }
+                }
+                "crawl-delay" => {
+                    seen_rule = true;
+                    if let Some(g) = cur_group.as_mut() {
+                        if let Ok(sec) = val.parse::<u32>() {
+                            g.crawl_delay = Some(sec);
+                        }
+                    }
+                }
+                "sitemap" => {
+                    if !val.is_empty() {
+                        out.sitemaps.push(String::from(val));
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(g) = cur_group {
+            out.groups.push(g);
+        }
+        out
+    }
+
+    /// Evaluates whether `user_agent` may fetch `path` per RFC 9309 longest-match precedence (`Allow` wins ties).
+    pub fn is_allowed(&self, user_agent: &str, path: &str) -> bool {
+        let ua = user_agent.to_ascii_lowercase();
+        let mut matched_group: Option<&RobotsGroup> = None;
+        let mut wildcard_group: Option<&RobotsGroup> = None;
+        for g in &self.groups {
+            for agent in &g.user_agents {
+                if agent == "*" {
+                    if wildcard_group.is_none() {
+                        wildcard_group = Some(g);
+                    }
+                } else if ua.contains(agent.as_str()) {
+                    matched_group = Some(g);
+                }
+            }
+        }
+        let Some(group) = matched_group.or(wildcard_group) else {
+            return true;
+        };
+        let mut best_len: usize = 0;
+        let mut best_allow: Option<bool> = None;
+        for r in &group.rules {
+            if pattern_matches(&r.pattern, path) {
+                let plen = r.pattern.len();
+                if best_allow.is_none() || plen > best_len || (plen == best_len && r.allow) {
+                    best_len = plen;
+                    best_allow = Some(r.allow);
+                }
+            }
+        }
+        best_allow.unwrap_or(true)
+    }
+
+    pub fn render(&self) -> String {
+        let mut out = String::new();
+        for g in &self.groups {
+            for ua in &g.user_agents {
+                out.push_str(&format!("User-agent: {}\n", ua));
+            }
+            for r in &g.rules {
+                let dir = if r.allow { "Allow" } else { "Disallow" };
+                out.push_str(&format!("{}: {}\n", dir, r.pattern));
+            }
+            if let Some(cd) = g.crawl_delay {
+                out.push_str(&format!("Crawl-delay: {}\n", cd));
+            }
+            out.push('\n');
+        }
+        for sm in &self.sitemaps {
+            out.push_str(&format!("Sitemap: {}\n", sm));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn robots_txt_rfc9309_longest_match_and_xml_sitemap_generation() {
+        let raw = "\
+User-agent: *
+Disallow: /api/v1/admin/
+Allow: /api/v1/markets
+Disallow: /*.internal$
+Crawl-delay: 2
+
+User-agent: AuditBot
+Allow: /
+
+Sitemap: https://exchange.example/sitemap.xml
+";
+        let rb = RobotsTxt::parse(raw);
+        assert!(!rb.is_allowed("GenericCrawler", "/api/v1/admin/keys"));
+        assert!(rb.is_allowed("GenericCrawler", "/api/v1/markets"));
+        assert!(!rb.is_allowed("GenericCrawler", "/debug/dump.internal"));
+        assert!(rb.is_allowed("GenericCrawler", "/debug/dump.internal.json"));
+        assert!(rb.is_allowed("AuditBot/1.0", "/api/v1/admin/keys"));
+        assert_eq!(rb.sitemaps, vec![String::from("https://exchange.example/sitemap.xml")]);
+        assert!(rb.render().contains("Sitemap: https://exchange.example/sitemap.xml"));
+
+        let mut sm = Sitemap::new();
+        sm.add_url(
+            "https://exchange.example/api/v1/markets?a=1&b=2",
+            Some("2026-12-23"),
+            Some("hourly"),
+            Some("0.9"),
+        );
+        let xml = sm.to_xml();
+        assert!(xml.contains("<urlset ") && xml.contains("a=1&amp;b=2") && xml.contains("<priority>0.9</priority>"));
+
+        let idx = render_sitemap_index(&[("https://exchange.example/sitemap.xml", Some("2026-12-23"))]);
+        assert!(idx.contains("<sitemapindex ") && idx.contains("</sitemapindex>"));
+    }
+}
